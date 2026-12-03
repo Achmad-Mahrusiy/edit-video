@@ -1,0 +1,10 @@
+# installed / generated
+node_modules/
+out/
+whisper.cpp/
+whisper.cpp.log
+
+# copyrighted content: the song and its lyrics stay local, never in the repo
+public/*.mp3
+src/lyrics.json
+whisper-*.json

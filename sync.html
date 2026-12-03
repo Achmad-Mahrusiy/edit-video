@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drown Sync</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  /* same palette as the video (src/theme.ts) so the words look like they do on screen */
+  :root { --bg:#030507; --panel:#0a1014; --ink:#d6e4e7; --teal:#57c7bd; --amber:#e9b35f; --dim:#8aa0aa; --coral:#ff5d4f; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 'IBM Plex Sans', system-ui, sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 20px 16px 120px; }
+  h1 { font: 600 18px 'IBM Plex Mono', monospace; color: var(--teal); margin: 0 0 4px; }
+  .help { color: var(--dim); margin: 0 0 16px; }
+  .help kbd { font: 12px 'IBM Plex Mono', monospace; border: 1px solid #2a3940; border-radius: 4px; padding: 1px 5px; color: var(--ink); }
+  .bar { position: sticky; top: 0; z-index: 2; background: var(--bg); padding: 10px 0; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; border-bottom: 1px solid #16232a; }
+  button, select { font: 500 14px 'IBM Plex Sans', sans-serif; color: var(--ink); background: var(--panel); border: 1px solid #22323a; border-radius: 6px; padding: 8px 12px; cursor: pointer; }
+  button:hover { border-color: var(--teal); }
+  button:focus-visible, select:focus-visible, .line:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+  button.on { background: var(--teal); color: var(--bg); border-color: var(--teal); }
+  #tap { background: var(--amber); color: var(--bg); border-color: var(--amber); font-weight: 600; min-width: 120px; }
+  #clock { font: 600 15px 'IBM Plex Mono', monospace; color: var(--teal); margin-left: auto; min-width: 70px; text-align: right; }
+  #status { min-height: 1.5em; color: var(--dim); margin: 8px 0 0; }
+  #status.warn { color: var(--coral); }
+  .line { display: flex; gap: 12px; align-items: baseline; padding: 8px 6px; border-radius: 6px; cursor: pointer; }
+  .line:hover { background: var(--panel); }
+  .line .no { font: 12px 'IBM Plex Mono', monospace; color: var(--dim); width: 24px; flex: none; text-align: right; }
+  .words { display: flex; flex-wrap: wrap; gap: 4px 10px; font: 18px 'IBM Plex Mono', monospace; }
+  .word { display: inline-flex; flex-direction: column; align-items: center; padding: 2px 4px; border-radius: 4px; }
+  .word small { font: 11px 'IBM Plex Mono', monospace; color: var(--dim); }
+  .word.err { color: var(--coral); }
+  .word.next { box-shadow: inset 0 -3px 0 var(--amber); }
+  .word.live { background: var(--teal); color: var(--bg); }
+  .word.live small { color: var(--bg); }
+  .word.bad small { color: var(--coral); }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 20px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>drown // sync</h1>
+  <p class="help">
+    Klik satu baris untuk mulai dari situ (lagu diputar 2 detik sebelumnya). Tekan <kbd>Spasi</kbd> atau tombol <b>Ketuk</b> tepat saat vokalis mulai menyanyikan kata yang bergaris kuning.
+    <kbd>Backspace</kbd> mundur satu kata dan memutar ulang. <kbd>Enter</kbd> putar/jeda tanpa menandai.
+    Mode <b>Cek</b> hanya menyorot kata sesuai waktu sekarang, tanpa mengubah apa pun. Selesai: <b>Unduh JSON</b>.
+  </p>
+  <div class="bar">
+    <button id="tap" type="button">Ketuk (Spasi)</button>
+    <button id="play" type="button">Putar</button>
+    <button id="check" type="button" aria-pressed="false">Cek</button>
+    <label>Kecepatan
+      <select id="rate"><option value="0.5">0.5x</option><option value="0.75">0.75x</option><option value="1" selected>1x</option></select>
+    </label>
+    <span id="clock">0.00</span>
+  </div>
+  <p id="status" role="status"></p>
+  <div id="lines"></div>
+  <div class="actions">
+    <button id="download" type="button">Unduh JSON</button>
+    <button id="copy" type="button">Salin JSON</button>
+    <button id="reset" type="button">Kembalikan waktu awal</button>
+  </div>
+  <audio id="audio" preload="auto"></audio>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const audio = $('audio'), status = $('status');
+const PRE_ROLL = 2; // seconds of song before the word you start from
+let data = [], original = '', words = [], next = 0, checking = false;
+
+const say = (msg, warn = false) => { status.textContent = msg; status.className = warn ? 'warn' : ''; };
+const wordsOf = (tpl) => [...tpl.matchAll(/\{([^}]*)\}/g)].map((m) => m[1]);
+const timeOf = (k) => data[words[k].li].times[words[k].wi];
+const textOf = (k) => words[k].el.firstChild.textContent;
+
+function render() {
+  const box = $('lines');
+  box.innerHTML = '';
+  words = [];
+  data.forEach((line, li) => {
+    const row = document.createElement('div');
+    row.className = 'line';
+    row.tabIndex = 0;
+    row.setAttribute('role', 'button');
+    row.setAttribute('aria-label', `Mulai dari baris ${li + 1}`);
+    row.innerHTML = '<span class="no"></span><span class="words"></span>';
+    row.firstChild.textContent = li + 1;
+    wordsOf(line.tpl).forEach((w, wi) => {
+      const el = document.createElement('span');
+      el.className = 'word' + (line.kind === 'err' ? ' err' : '');
+      el.innerHTML = '<span></span><small></small>';
+      el.firstChild.textContent = w;
+      row.lastChild.appendChild(el);
+      words.push({ li, wi, el });
+    });
+    const start = () => startAt(words.findIndex((w) => w.li === li));
+    row.addEventListener('click', start);
+    row.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); start(); } });
+    box.appendChild(row);
+  });
+  refresh();
+}
+
+function refresh() {
+  words.forEach((w, k) => {
+    const t = timeOf(k);
+    w.el.lastChild.textContent = t.toFixed(2);
+    w.el.classList.toggle('bad', k > 0 && !(t > timeOf(k - 1))); // out of order: a tap was missed or doubled
+    w.el.classList.toggle('next', !checking && k === next);
+  });
+}
+
+function startAt(k) {
+  if (k < 0) return;
+  next = k;
+  audio.currentTime = Math.max(0, timeOf(k) - PRE_ROLL);
+  audio.play();
+  refresh();
+  words[k].el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  say(checking ? `Cek dari baris ${words[k].li + 1}.` : `Siap: ketuk saat "${textOf(k)}" mulai dinyanyikan.`);
+}
+
+function tap() {
+  if (checking) return say('Matikan mode Cek dulu untuk menandai.', true);
+  if (next >= words.length) return say('Semua kata sudah ditandai. Unduh JSON.');
+  if (audio.paused) return say('Putar lagunya dulu (klik baris atau Enter).', true);
+  const w = words[next];
+  data[w.li].times[w.wi] = Math.round(audio.currentTime * 100) / 100;
+  next++;
+  refresh();
+  if (next < words.length) words[next].el.scrollIntoView({ block: 'nearest' });
+  say(next < words.length ? `Berikutnya: "${textOf(next)}"` : 'Selesai. Cek hasilnya, lalu Unduh JSON.');
+}
+
+function undo() {
+  if (next === 0) return;
+  next--;
+  audio.currentTime = Math.max(0, timeOf(Math.max(0, next - 1)) - PRE_ROLL);
+  audio.play();
+  refresh();
+  say(`Ulang: ketuk saat "${textOf(next)}" mulai.`);
+}
+
+function tick() {
+  $('clock').textContent = audio.currentTime.toFixed(2);
+  if (checking) {
+    let live = -1;
+    words.forEach((w, k) => { if (timeOf(k) <= audio.currentTime) live = k; });
+    words.forEach((w, k) => w.el.classList.toggle('live', k === live));
+  }
+}
+
+const json = () => JSON.stringify(data, null, 1);
+
+$('tap').addEventListener('click', tap);
+$('play').addEventListener('click', () => (audio.paused ? audio.play() : audio.pause()));
+audio.addEventListener('play', () => ($('play').textContent = 'Jeda'));
+audio.addEventListener('pause', () => ($('play').textContent = 'Putar'));
+audio.addEventListener('error', () => say('Audio tidak bisa dimuat. Buka halaman ini lewat server lokal di folder proyek.', true));
+$('rate').addEventListener('change', (e) => (audio.playbackRate = Number(e.target.value)));
+$('check').addEventListener('click', (e) => {
+  checking = !checking;
+  e.currentTarget.classList.toggle('on', checking);
+  e.currentTarget.setAttribute('aria-pressed', String(checking));
+  if (!checking) words.forEach((w) => w.el.classList.remove('live'));
+  refresh();
+  say(checking ? 'Mode Cek: kata menyala sesuai waktu tersimpan.' : 'Mode Ketuk.');
+});
+$('download').addEventListener('click', () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([json()], { type: 'application/json' }));
+  a.download = 'drown-timing.json';
+  a.click();
+  say('Tersimpan sebagai drown-timing.json di folder Unduhan.');
+});
+$('copy').addEventListener('click', () => navigator.clipboard.writeText(json()).then(() => say('JSON disalin.'), () => say('Gagal menyalin. Pakai Unduh JSON.', true)));
+$('reset').addEventListener('click', () => { data = JSON.parse(original); next = 0; render(); say('Waktu dikembalikan ke isi src/lyrics.json.'); });
+
+document.addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'SELECT') return;
+  if (e.code === 'Space') { e.preventDefault(); tap(); }
+  else if (e.key === 'Backspace') { e.preventDefault(); undo(); }
+  else if (e.key === 'Enter' && e.target === document.body) { e.preventDefault(); audio.paused ? audio.play() : audio.pause(); }
+});
+
+// load the mp3 as a blob: python's http.server ignores Range requests, so a plain src cannot seek
+fetch('public/drown.mp3')
+  .then((r) => { if (!r.ok) throw new Error(r.status); return r.blob(); })
+  .then((b) => { audio.src = URL.createObjectURL(b); })
+  .catch(() => say('public/drown.mp3 tidak terbaca. Buka halaman ini lewat server lokal di folder proyek.', true));
+
+fetch('src/lyrics.json')
+  .then((r) => { if (!r.ok) throw new Error(r.status); return r.text(); })
+  .then((txt) => { original = txt; data = JSON.parse(txt); render(); say('Klik baris 1 untuk mulai.'); setInterval(tick, 33); })
+  .catch(() => say('src/lyrics.json tidak terbaca. Buka halaman ini lewat server lokal di folder proyek.', true));
+</script>
+</body>
+</html>
